@@ -43,6 +43,11 @@ class HexagonOptions:
     htp_kernel_gen: bool = False
     target_artifact: str = "o"
     iterations: int = 10  # Triton specific benchmarking iteration count
+    # LLVM IR optimization level for the main generated module.  O2 is the
+    # default because the v73 Hexagon backend can emit an invalid pre-frame
+    # stack spill for the offset-aware HexKL micro lowering at O3.  O3 remains
+    # available as an explicit experimental option.
+    llvmOptLevel: int = 2
 
     # Hexagon Linalg Options
     fusion: bool = True
@@ -57,7 +62,10 @@ class HexagonOptions:
     enableConvertToHexagonmem: bool = True  # rewrites memref.alloc/copy to hexagonmem.*
     enableHexagonmemCopyToDMA: bool = False  # rewrites hexmem.copy to memref.dma_*
     enableHexKL: bool = False  # use HexKL to lower matmul and convolutions
-    hexKLMode: str = "micro"  # possible options "macro", "micro"
+    enableHexKLBatchMatmul: bool = False  # expose runtime batch GEMMs to HexKL micro lowering
+    enableHexKLMicroWorkspacePlanning: bool = True  # reuse sequential static micro workspaces
+    enableHexKLMicroStaticWorkspace: bool = True  # use static 2 KiB-aligned micro workspaces
+    hexKLMode: str = "micro"  # possible options "macro", "micro", "hybrid"
     enableMultiThreading: bool = (
         False  # linalg-generic based multi-threading (FormVirtualThreadsPass)
     )

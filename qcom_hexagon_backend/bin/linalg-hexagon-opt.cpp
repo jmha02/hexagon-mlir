@@ -14,6 +14,7 @@
 #include "mlir/Conversion/VectorToLLVM/ConvertVectorToLLVM.h"
 #include "mlir/Conversion/VectorToSCF/VectorToSCF.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/Linalg/IR/Linalg.h"
 #include "mlir/Dialect/Linalg/Passes.h"
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/InitAllDialects.h"
@@ -44,6 +45,7 @@
 int main(int argc, char **argv) {
   mlir::DialectRegistry registry;
   mlir::registerAllDialects(registry);   // TODO: restrict
+  registry.insert<mlir::linalg::LinalgDialect>();
   mlir::registerAllPasses();             // TODO: restrict
   mlir::registerAllExtensions(registry); // TODO: restrict
 
@@ -84,7 +86,9 @@ int main(int argc, char **argv) {
   mlir::hexagon::registerDecomposeTensorConcatPass();
   mlir::hexagon::registerMatmulToConvPass();
   mlir::hexagon::registerMatmulToHexKLPass();
+  mlir::hexagon::registerBatchMatmulToHexKLPass();
   mlir::hexagon::registerDecomposeHexKLMatmulPass();
+  mlir::hexagon::registerPlanHexKLMicroWorkspacesPass();
   mlir::hexagon::registerConvTilingPass();
   mlir::hexagon::registerDMAToLLVMPass();
   mlir::hexagon::registerExpandMathOpsPass();

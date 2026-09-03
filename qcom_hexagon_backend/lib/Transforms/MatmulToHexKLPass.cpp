@@ -42,9 +42,11 @@ namespace {
 
 struct MatmulToHexKL final : public OpRewritePattern<linalg::MatmulOp> {
   bool isMacroMode;
+  bool isHybridMode;
 
-  MatmulToHexKL(MLIRContext *ctx, bool macroMode)
-      : OpRewritePattern(ctx), isMacroMode(macroMode) {}
+  MatmulToHexKL(MLIRContext *ctx, StringRef mode)
+      : OpRewritePattern(ctx), isMacroMode(mode == "macro"),
+        isHybridMode(mode == "hybrid") {}
 
   bool isConstantWeight(Value weight) const {
     return weight.getDefiningOp<arith::ConstantOp>() != nullptr;
@@ -92,7 +94,22 @@ struct MatmulToHexKL final : public OpRewritePattern<linalg::MatmulOp> {
     int64_t K = aType.getShape()[1];
     int64_t N = bType.getShape()[1];
 
-    if (isMacroMode) {
+    // Hybrid mode uses the macro API for constant, shape-compatible weights
+    // and the micro API for runtime operands (and for macro-incompatible
+    // shapes such as the 50k-wide OPT vocabulary projection).
+    bool useMacro = isMacroMode || (isHybridMode && isConstantWeight(B));
+    constexpr int64_t kMacroMaxM = 1600;
+    constexpr int64_t kMacroMaxN = 5120;
+    constexpr int64_t kMacroMaxK = 76030;
+    constexpr int64_t kMacroBlock = 32;
+    bool macroShapeCompatible =
+        M <= kMacroMaxM && N <= kMacroMaxN && K <= kMacroMaxK &&
+        M % kMacroBlock == 0 && N % kMacroBlock == 0 &&
+        K % kMacroBlock == 0;
+    if (isHybridMode && useMacro && !macroShapeCompatible)
+      useMacro = false;
+
+    if (useMacro) {
       // Macro mode requires constant weights
       if (!isConstantWeight(B)) {
         return rewriter.notifyMatchFailure(
@@ -100,9 +117,9 @@ struct MatmulToHexKL final : public OpRewritePattern<linalg::MatmulOp> {
                 "arith.constant)");
       }
 
-      const int64_t MAX_N_ROW = 1600;
-      const int64_t MAX_N_COL = 5120;
-      const int64_t MAX_N_INNER = 76030;
+      const int64_t MAX_N_ROW = kMacroMaxM;
+      const int64_t MAX_N_COL = kMacroMaxN;
+      const int64_t MAX_N_INNER = kMacroMaxK;
 
       if (M > MAX_N_ROW) {
         return rewriter.notifyMatchFailure(
@@ -122,7 +139,7 @@ struct MatmulToHexKL final : public OpRewritePattern<linalg::MatmulOp> {
                     std::to_string(MAX_N_INNER));
       }
 
-      const int64_t BLOCK_SIZE = 32;
+      const int64_t BLOCK_SIZE = kMacroBlock;
 
       if ((M % BLOCK_SIZE) != 0) {
         return rewriter.notifyMatchFailure(
@@ -146,18 +163,18 @@ struct MatmulToHexKL final : public OpRewritePattern<linalg::MatmulOp> {
     LLVM_DEBUG({
       llvm::dbgs() << "[" << DEBUG_TYPE
                    << "] Converting matmul to hexkl.matmul ("
-                   << (isMacroMode ? "macro" : "micro") << " mode):\n";
+                   << (useMacro ? "macro" : "micro") << " mode):\n";
       llvm::dbgs() << "  LHS: " << aType << " (M=" << M << ", K=" << K << ")\n";
       llvm::dbgs() << "  RHS: " << bType << " (K=" << K << ", N=" << N << ")\n";
       llvm::dbgs() << "  Output: " << cType << " (M=" << M << ", N=" << N
                    << ")\n";
-      if (isMacroMode) {
+      if (useMacro) {
         llvm::dbgs() << "  Weight is constant: "
                      << (isConstantWeight(B) ? "yes" : "no") << "\n";
       }
     });
 
-    if (isMacroMode) {
+    if (useMacro) {
       auto f16Shape = cType.getShape();
       auto f16Type = RankedTensorType::get(f16Shape, rewriter.getF16Type());
       Value f16Output = tensor::EmptyOp::create(rewriter, loc, f16Shape,
@@ -165,6 +182,7 @@ struct MatmulToHexKL final : public OpRewritePattern<linalg::MatmulOp> {
 
       auto hexklMatmul =
           hexkl::MatmulOp::create(rewriter, loc, f16Type, A, B, f16Output);
+      hexklMatmul->setAttr("hexkl.mode", rewriter.getStringAttr("macro"));
 
       Value result = hexklMatmul->getResult(0);
 
@@ -197,6 +215,7 @@ struct MatmulToHexKL final : public OpRewritePattern<linalg::MatmulOp> {
 
       auto hexklMatmul =
           hexkl::MatmulOp::create(rewriter, loc, cType, A, B, outputOperand);
+      hexklMatmul->setAttr("hexkl.mode", rewriter.getStringAttr("micro"));
 
       rewriter.replaceOp(op, hexklMatmul->getResult(0));
     }
@@ -215,11 +234,10 @@ struct MatmulToHexKLPass
   }
 
   void runOnOperation() override {
-    bool isMacroMode = (mode == "macro");
-
-    if (mode != "macro" && mode != "micro") {
+    if (mode != "macro" && mode != "micro" && mode != "hybrid") {
       emitError(getOperation()->getLoc(),
-                "Invalid mode '" + mode + "'. Must be 'macro' or 'micro'");
+                "Invalid mode '" + mode +
+                "'. Must be 'macro', 'micro', or 'hybrid'");
       return signalPassFailure();
     }
 
@@ -228,7 +246,7 @@ struct MatmulToHexKLPass
                << " mode)\n");
 
     RewritePatternSet patterns(&getContext());
-    patterns.add<MatmulToHexKL>(&getContext(), isMacroMode);
+    patterns.add<MatmulToHexKL>(&getContext(), mode);
 
     if (failed(applyPatternsGreedily(getOperation(), std::move(patterns)))) {
       LLVM_DEBUG(llvm::dbgs()

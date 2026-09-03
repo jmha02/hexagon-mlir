@@ -9,7 +9,8 @@
 //
 // This file implements a function-level pass that replaces alloc operations
 // (memref.alloc/hexagonmem.alloc) in VTCM address space (space 1) with views
-// into a single buffer, enabling memory reuse through offset assignment.
+// into a single buffer, enabling conservative block-local lifetime reuse
+// through offset assignment.
 //
 // If a function argument marked with the "hexagon.scratch" attribute is
 // present, that argument is used as the shared buffer (external VTCM mode).
@@ -28,9 +29,11 @@
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/MathExtras.h"
+#include <algorithm>
 #include <numeric>
 
 #define DEBUG_TYPE "memory-offsets"
@@ -49,6 +52,10 @@ struct AllocInfo {
   mlir::Operation *allocOp;
   mlir::MemRefType memRefType;
   int64_t sizeInBytes;
+  mlir::Block *block = nullptr;
+  int64_t start = -1;
+  int64_t end = -1;
+  bool canReuse = false;
 };
 
 /// Returns static size in bytes, or -1 if dynamic or unsupported.
@@ -91,6 +98,53 @@ llvm::SmallVector<AllocInfo, 8> collectAllocInfos(mlir::func::FuncOp func) {
             llvm::dyn_cast<mlir::MemRefType>(op->getResult(0).getType()))
       tryCollect(op, memRefType);
   });
+
+  // Build conservative block-local live intervals.  We only reuse an
+  // allocation when its defining operation and every direct user are in the
+  // same block.  A user that can create an alias is rejected as well; this
+  // avoids treating the source allocation as dead when a subview/cast escapes
+  // to a later operation or nested region.
+  for (auto &info : allocInfos) {
+    info.block = info.allocOp->getBlock();
+    if (!info.block)
+      continue;
+
+    llvm::DenseMap<mlir::Operation *, int64_t> positions;
+    int64_t position = 0;
+    for (mlir::Operation &blockOp : *info.block)
+      positions[&blockOp] = position++;
+
+    auto positionIt = positions.find(info.allocOp);
+    if (positionIt == positions.end())
+      continue;
+    info.start = positionIt->second;
+    info.end = info.start;
+    info.canReuse = true;
+
+    for (mlir::Operation *user : info.allocOp->getResult(0).getUsers()) {
+      if (user->getBlock() != info.block) {
+        info.canReuse = false;
+        break;
+      }
+
+      // These operations may keep an alias of the allocation alive beyond
+      // the direct user.  Keep such allocations exclusive until a full alias
+      // analysis is available.
+      if (isa<memref::CastOp, memref::SubViewOp, memref::ViewOp,
+              memref::ReinterpretCastOp, memref::CollapseShapeOp,
+              memref::ExpandShapeOp>(user)) {
+        info.canReuse = false;
+        break;
+      }
+
+      auto userPosition = positions.find(user);
+      if (userPosition == positions.end()) {
+        info.canReuse = false;
+        break;
+      }
+      info.end = std::max(info.end, userPosition->second);
+    }
+  }
 
   return allocInfos;
 }
@@ -142,27 +196,79 @@ mlir::Value createFallbackBuffer(mlir::OpBuilder &builder, mlir::Location loc,
                                      mlir::ValueRange{}, alignmentAttr);
 }
 
-/// Assigns flat, aligned offsets to each alloc.
-///
-/// Current restrictions:
-///  - All allocs are laid out simultaneously (no lifetime/liveness analysis).
-///    Non-overlapping lifetimes could share memory (future work).
-///  - Allocations must not be returned from loops.
-///  - Conditional allocations are always reserved (conservative).
-///  - Buffer base and inter-view alignment share the same value (default 2048).
-llvm::DenseMap<mlir::Operation *, int64_t>
-computeFlatOffsets(llvm::SmallVectorImpl<AllocInfo> &allocInfos,
-                   int64_t alignment) {
-  llvm::DenseMap<mlir::Operation *, int64_t> offsetMap;
-  int64_t currentOffset = 0;
+/// A conservative block-local arena plan.  Intervals from different blocks
+/// are never compared, and allocations with aliases or nested-region users
+/// remain exclusive.  This is intentionally weaker than a whole-function
+/// control-flow liveness analysis, but it is sufficient to reuse sequential
+/// staging buffers without changing the semantics of loops or branches.
+struct OffsetPlan {
+  llvm::DenseMap<mlir::Operation *, int64_t> offsets;
+  int64_t totalRequiredSize = 0;
+};
+
+struct Placement {
+  mlir::Block *block;
+  int64_t start;
+  int64_t end;
+  int64_t offset;
+  int64_t size;
+  bool canReuse;
+};
+
+OffsetPlan computeLifetimeOffsets(
+    llvm::SmallVectorImpl<AllocInfo> &allocInfos, int64_t alignment) {
+  OffsetPlan plan;
+  llvm::SmallVector<Placement, 8> placements;
 
   for (auto &info : allocInfos) {
-    currentOffset = llvm::alignTo(currentOffset, alignment);
-    offsetMap[info.allocOp] = currentOffset;
-    currentOffset += info.sizeInBytes;
+    int64_t chosenOffset = -1;
+    if (info.canReuse) {
+      // First-fit reuse of a previous block-local placement that has already
+      // ended.  Every other placement is checked so a reused range cannot
+      // overlap a live or exclusive allocation.
+      for (const auto &candidate : placements) {
+        if (!candidate.canReuse || candidate.block != info.block ||
+            candidate.end >= info.start || candidate.size < info.sizeInBytes)
+          continue;
+
+        bool conflicts = false;
+        for (const auto &other : placements) {
+          if (other.block != info.block)
+            continue;
+          bool otherLive = !other.canReuse || other.end >= info.start;
+          if (!otherLive)
+            continue;
+          int64_t candidateEnd = candidate.offset + info.sizeInBytes;
+          int64_t otherEnd = other.offset + other.size;
+          if (candidate.offset < otherEnd && other.offset < candidateEnd) {
+            conflicts = true;
+            break;
+          }
+        }
+        if (!conflicts) {
+          chosenOffset = candidate.offset;
+          break;
+        }
+      }
+    }
+
+    if (chosenOffset < 0) {
+      chosenOffset = llvm::alignTo(plan.totalRequiredSize, alignment);
+      plan.totalRequiredSize = chosenOffset + info.sizeInBytes;
+    }
+
+    plan.offsets[info.allocOp] = chosenOffset;
+    placements.push_back({info.block, info.start, info.end, chosenOffset,
+                          info.sizeInBytes, info.canReuse});
+    LLVM_DEBUG(llvm::dbgs() << "[" DEBUG_TYPE "] allocation " << info.allocOp
+                            << " size=" << info.sizeInBytes
+                            << " interval=[" << info.start << "," << info.end
+                            << "] offset=" << chosenOffset
+                            << " reusable=" << (info.canReuse ? "yes" : "no")
+                            << "\n");
   }
 
-  return offsetMap;
+  return plan;
 }
 
 /// Replaces allocs with memref.view into the shared buffer using static
@@ -225,13 +331,10 @@ struct MemoryOffsetsPass : public ::impl::MemoryOffsetsBase<MemoryOffsetsPass> {
     if (allocInfos.empty())
       return;
 
-    // Compute total required size from static allocs (naive summation —
-    // no liveness analysis; see restrictions in computeFlatOffsets).
-    int64_t totalRequiredSize = 0;
-    for (auto &info : allocInfos) {
-      totalRequiredSize = llvm::alignTo(totalRequiredSize, alignment);
-      totalRequiredSize += info.sizeInBytes;
-    }
+    // Compute a conservative lifetime-aware arena plan.  The returned size
+    // is the peak arena size, not the sum of every allocation.
+    OffsetPlan plan = computeLifetimeOffsets(allocInfos, alignment);
+    int64_t totalRequiredSize = plan.totalRequiredSize;
 
     // Determine buffer: use existing VTCM scratch arg if present,
     // otherwise create an internal hexagonmem.alloc (fallback).
@@ -255,9 +358,8 @@ struct MemoryOffsetsPass : public ::impl::MemoryOffsetsBase<MemoryOffsetsPass> {
       // removeDeallocOps must precede replaceAllocOpsWithViews: the former
       // iterates allocOp->getUsers(), which becomes invalid after the latter
       // erases the alloc ops.
-      auto offsetMap = computeFlatOffsets(allocInfos, alignment);
       removeDeallocOpsForReplacedAllocs(allocInfos);
-      replaceAllocOpsWithViews(builder, buffer, allocInfos, offsetMap);
+      replaceAllocOpsWithViews(builder, buffer, allocInfos, plan.offsets);
       return;
     }
 
@@ -295,9 +397,8 @@ struct MemoryOffsetsPass : public ::impl::MemoryOffsetsBase<MemoryOffsetsPass> {
     // removeDeallocOps must precede replaceAllocOpsWithViews: the former
     // iterates allocOp->getUsers(), which becomes invalid after the latter
     // erases the alloc ops.
-    auto offsetMap = computeFlatOffsets(allocInfos, alignment);
     removeDeallocOpsForReplacedAllocs(allocInfos);
-    replaceAllocOpsWithViews(builder, buffer, allocInfos, offsetMap);
+    replaceAllocOpsWithViews(builder, buffer, allocInfos, plan.offsets);
   }
 };
 } // namespace

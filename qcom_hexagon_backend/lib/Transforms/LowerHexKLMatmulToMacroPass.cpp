@@ -47,6 +47,11 @@ struct LowerHexKLMatmulToMacro : public OpRewritePattern<hexkl::MatmulOp> {
 
   LogicalResult matchAndRewrite(hexkl::MatmulOp op,
                                 PatternRewriter &rewriter) const override {
+    if (auto mode = op->getAttrOfType<StringAttr>("hexkl.mode");
+        mode && mode.getValue() != "macro")
+      return rewriter.notifyMatchFailure(op,
+                                         "matmul is marked for micro lowering");
+
     Location loc = op.getLoc();
     Value lhs = op.getLhs();   // Activation (M×K)
     Value rhs = op.getRhs();   // Weight (K×N) - preprocessed to WH layout
@@ -240,6 +245,29 @@ struct LowerHexKLMatmulToMacroPass
     return outermostLoop;
   }
 
+  bool isMicroMatmul(hexkl::MatmulOp op) {
+    auto mode = op->getAttrOfType<StringAttr>("hexkl.mode");
+    return mode && mode.getValue() == "micro";
+  }
+
+  bool isMacroMatmul(hexkl::MatmulOp op) {
+    auto mode = op->getAttrOfType<StringAttr>("hexkl.mode");
+    return !mode || mode.getValue() == "macro";
+  }
+
+  // A hybrid graph can contain a macro matmul and a runtime micro matmul in
+  // the same SCF loop (for example after expanding a batched attention op).
+  // The macro API's lock must not remain held while the micro API is entered.
+  // Such a loop is therefore not eligible for loop-wide macro setup.
+  bool loopContainsMicro(scf::ForOp loop) {
+    bool found = false;
+    loop.walk([&](hexkl::MatmulOp matmul) {
+      if (isMicroMatmul(matmul))
+        found = true;
+    });
+    return found;
+  }
+
   bool areConsecutive(hexkl::MatmulOp op1, hexkl::MatmulOp op2) {
     Operation *current = op1->getNextNode();
     while (current && current != op2) {
@@ -261,8 +289,22 @@ struct LowerHexKLMatmulToMacroPass
     SmallVector<hexkl::MatmulOp> standaloneMatmuls;
     SmallVector<std::pair<Operation *, Operation *>> standaloneGroups;
 
+    // If this function contains any micro-marked operation, use only short
+    // macro regions for every macro operation. This conservative function-wide
+    // rule also covers loops whose structure is changed by a later lowering
+    // pass, and prevents a macro HMX lock from spanning a runtime micro call.
+    bool hasMicroMatmuls = false;
     funcOp.walk([&](hexkl::MatmulOp matmulOp) {
-      if (auto outermostLoop = getOutermostLoop(matmulOp)) {
+      if (isMicroMatmul(matmulOp))
+        hasMicroMatmuls = true;
+    });
+
+    funcOp.walk([&](hexkl::MatmulOp matmulOp) {
+      if (!isMacroMatmul(matmulOp))
+        return;
+      if (auto outermostLoop = getOutermostLoop(matmulOp);
+          !hasMicroMatmuls && outermostLoop &&
+              !loopContainsMicro(outermostLoop)) {
         handledLoops.insert(outermostLoop.getOperation());
         return;
       }
@@ -280,11 +322,17 @@ struct LowerHexKLMatmulToMacroPass
 
       Operation *current = matmulOp->getNextNode();
       hexkl::MatmulOp currentMatmul = matmulOp;
+      scf::ForOp groupLoop = getOutermostLoop(matmulOp);
       while (current) {
         auto nextMatmul = dyn_cast<hexkl::MatmulOp>(current);
         if (!nextMatmul)
           break;
-        if (getOutermostLoop(nextMatmul) ||
+        if (!isMacroMatmul(nextMatmul))
+          break;
+        scf::ForOp nextLoop = getOutermostLoop(nextMatmul);
+        if (nextMatmul->getBlock() != currentMatmul->getBlock() ||
+            nextLoop != groupLoop ||
+            (nextLoop && !loopContainsMicro(nextLoop)) ||
             !areConsecutive(currentMatmul, nextMatmul))
           break;
         groupEnd = nextMatmul.getOperation();
@@ -297,6 +345,18 @@ struct LowerHexKLMatmulToMacroPass
     }
 
     OpBuilder builder(funcOp.getContext());
+
+    // The macro API documents initialize/finalize as function-lifetime
+    // operations.  This matters in hybrid mode: finalizing the macro runtime
+    // between a macro GEMM and a micro GEMM leaves the HMX state in a form in
+    // which the micro setup routine can fault on v73.  Keep the runtime
+    // initialized for the whole function, but still release the HMX lock
+    // around every macro group so micro operations can run in between.
+    if (hasMicroMatmuls && !standaloneGroups.empty()) {
+      builder.setInsertionPointToStart(&funcOp.front());
+      hexkl::MacroInitializeOp::create(builder, funcOp.getLoc());
+    }
+
     for (Operation *loopOp : handledLoops) {
       auto forOp = cast<scf::ForOp>(loopOp);
       builder.setInsertionPoint(forOp);
@@ -310,12 +370,23 @@ struct LowerHexKLMatmulToMacroPass
 
     for (auto [groupStart, groupEnd] : standaloneGroups) {
       builder.setInsertionPoint(groupStart);
-      hexkl::MacroInitializeOp::create(builder, groupStart->getLoc());
+      if (!hasMicroMatmuls)
+        hexkl::MacroInitializeOp::create(builder, groupStart->getLoc());
       hexkl::MacroLockHmxOp::create(builder, groupStart->getLoc());
 
       builder.setInsertionPointAfter(groupEnd);
       hexkl::MacroUnlockHmxOp::create(builder, groupEnd->getLoc());
-      hexkl::MacroFinalizeOp::create(builder, groupEnd->getLoc());
+      if (!hasMicroMatmuls)
+        hexkl::MacroFinalizeOp::create(builder, groupEnd->getLoc());
+    }
+
+    if (hasMicroMatmuls && !standaloneGroups.empty()) {
+      SmallVector<func::ReturnOp> returns;
+      funcOp.walk([&](func::ReturnOp ret) { returns.push_back(ret); });
+      for (func::ReturnOp ret : returns) {
+        builder.setInsertionPoint(ret);
+        hexkl::MacroFinalizeOp::create(builder, ret.getLoc());
+      }
     }
 
     RewritePatternSet patterns(&getContext());

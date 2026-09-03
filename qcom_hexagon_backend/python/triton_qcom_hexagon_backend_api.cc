@@ -48,6 +48,7 @@
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/MLIRContext.h"
+#include "mlir/IR/OpDefinition.h"
 #include "mlir/IR/SymbolTable.h"
 #include "mlir/Support/LogicalResult.h"
 #include "llvm/Support/Casting.h" // for llvm::isa / mlir::isa
@@ -56,6 +57,7 @@
 #include "llvm/Support/Debug.h"
 
 #include <regex>
+#include <stdexcept>
 
 #include "LinkRuntimeModules.h"
 
@@ -114,6 +116,33 @@ fixAlignedAllocTypes(llvm::LLVMContext &context, llvm::Module *originalModule,
 }
 
 namespace hexagon_backend {
+
+static mlir::hexagon::LLVMOptimizationLevel getLLVMOptimizationLevel(
+    const std::unordered_map<std::string, std::string> &options_map) {
+  auto it = options_map.find("llvmOptLevel");
+  if (it == options_map.end())
+    return mlir::hexagon::LLVMOptimizationLevel::O2;
+
+  int level = 2;
+  try {
+    level = std::stoi(it->second);
+  } catch (const std::exception &) {
+    fail("llvmOptLevel must be an integer in [0, 3]");
+  }
+  switch (level) {
+  case 0:
+    return mlir::hexagon::LLVMOptimizationLevel::O0;
+  case 1:
+    return mlir::hexagon::LLVMOptimizationLevel::O1;
+  case 2:
+    return mlir::hexagon::LLVMOptimizationLevel::O2;
+  case 3:
+    return mlir::hexagon::LLVMOptimizationLevel::O3;
+  default:
+    fail("llvmOptLevel must be an integer in [0, 3]");
+  }
+  return mlir::hexagon::LLVMOptimizationLevel::O2;
+}
 
 /// Classify argument types. We treat tensors, memrefs, and LLVM pointers as
 /// "buffer-like". Everything else (integers, floats, index, vectors, etc.)
@@ -348,6 +377,9 @@ void loadDialects(mlir::MLIRContext &context) {
   mlir::DialectRegistry registry;
   mlir::registerAllDialects(registry);   // TODO: restrict
   mlir::registerAllExtensions(registry); // TODO: restrict
+  // Keep the concrete Linalg dialect in the registry so textual Torch-MLIR
+  // modules use the same registration path as the standalone optimizer.
+  registry.insert<mlir::linalg::LinalgDialect>();
 
   registry.insert<mlir::crouton::CroutonDialect>();
   registry.insert<mlir::hexagonmem::HexagonMemDialect>();
@@ -364,13 +396,40 @@ void loadDialects(mlir::MLIRContext &context) {
   context.loadAllAvailableDialects();
 }
 
+// Older Torch-MLIR text does not print the generated
+// `operandSegmentSizes` attribute for tensor Linalg operations.  The pinned
+// Hexagon-MLIR build uses the newer Linalg op definitions, where this
+// attribute is required by AttrSizedOperandSegments during verification.
+// Restore the unambiguous two-segment layout used by the Torch-MLIR tensor
+// ops (`ins`, then `outs`) before running the Hexagon lowering pipeline.
+static void repairLegacyLinalgOperandSegmentSizes(mlir::ModuleOp module) {
+  module.walk([](mlir::Operation *op) {
+    if (!op->getName().getStringRef().starts_with("linalg.") ||
+        op->getAttr("operandSegmentSizes") || op->getNumOperands() == 0 ||
+        op->getNumResults() == 0)
+      return;
+
+    const int64_t outputCount = op->getNumResults();
+    const int64_t inputCount = op->getNumOperands() - outputCount;
+    if (inputCount < 0)
+      return;
+
+    llvm::SmallVector<int32_t, 2> segmentSizes = {
+        static_cast<int32_t>(inputCount),
+        static_cast<int32_t>(outputCount)};
+    op->setAttr("operandSegmentSizes",
+                mlir::DenseI32ArrayAttr::get(op->getContext(), segmentSizes));
+  });
+}
+
 mlir::ModuleOp parseMlirFromFile(const std::string &path,
                                  mlir::MLIRContext &context) {
   mlir::OwningOpRef<mlir::ModuleOp> module =
       mlir::parseSourceFile<mlir::ModuleOp>(path, &context);
   if (!module)
     fail("Parse MLIR file failed.");
-  return module->clone();
+  repairLegacyLinalgOperandSegmentSizes(*module);
+  return module.release();
 }
 
 mlir::ModuleOp parseMlirFromString(const std::string &src,
@@ -379,7 +438,8 @@ mlir::ModuleOp parseMlirFromString(const std::string &src,
       mlir::parseSourceString<mlir::ModuleOp>(src, &context);
   if (!module)
     fail("Parse MLIR string failed.");
-  return module->clone();
+  repairLegacyLinalgOperandSegmentSizes(*module);
+  return module.release();
 }
 
 std::vector<std::vector<char>> translateLinalgToObj(
@@ -420,6 +480,8 @@ std::vector<std::vector<char>> translateLinalgToObj(
                               << " modules, including the main (code) one"
                               << "\n");
   // Iterating through each LLVM/MLIR module that has been produced
+  const mlir::hexagon::LLVMOptimizationLevel requestedOptLevel =
+      getLLVMOptimizationLevel(options_map);
   int module_id = -1; // current module being treated
   for (mlir::ModuleOp current_mlir_mod : mods) {
     module_id++;
@@ -432,11 +494,12 @@ std::vector<std::vector<char>> translateLinalgToObj(
     DBG("[Module " << module_id
                    << "] - STEP 1 - Calling translateHexagonMlirLlvmToLLVMIR"
                    << "\n");
-    // If it's the main module (for the code), use the optLevel 3,
+    // If it's the main module (for the code), use the requested optimization
+    // level,
     // otherwise no opt to avoid the modules containing only constants of
     // being completely elided
     mlir::hexagon::LLVMOptimizationLevel opt_level_translation =
-        (module_id == 0) ? mlir::hexagon::LLVMOptimizationLevel::O3
+        (module_id == 0) ? requestedOptLevel
                          : mlir::hexagon::LLVMOptimizationLevel::NoOptimization;
     // LLVM/MLIR module to LLVM-IR
     std::unique_ptr<llvm::Module> current_llvm_mod =
@@ -522,8 +585,10 @@ std::string translateLinalgToLLVMIR(
   // llvm mlir module to llvm ir
   llvm::LLVMContext llvmContext;
 
+  const mlir::hexagon::LLVMOptimizationLevel requestedOptLevel =
+      getLLVMOptimizationLevel(options_map);
   auto llvmModule = ::mlir::hexagon::translateHexagonMlirLlvmToLLVMIR(
-      &llvmContext, mod, options_map, mlir::hexagon::LLVMOptimizationLevel::O3);
+      &llvmContext, mod, options_map, requestedOptLevel);
 
   if (!llvmModule)
     fail("Failed to translate TritonHexagon to LLVM IR.");

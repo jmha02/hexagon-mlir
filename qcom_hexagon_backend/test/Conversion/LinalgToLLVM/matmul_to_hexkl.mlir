@@ -17,5 +17,5 @@ func.func @matmul_hexkl(%arg0: memref<256x128xf16>,
 // CHECK:  %[[Input1:.*]] = bufferization.to_tensor %arg0 restrict : memref<256x128xf16> to tensor<256x128xf16>
 // CHECK:  %[[Input2:.*]] = bufferization.to_tensor %arg1 restrict : memref<128x64xf16> to tensor<128x64xf16>
 // CHECK:  %[[Empty:.*]] = tensor.empty() : tensor<256x64xf32>
-// CHECK:  %[[Res:.*]] = hexkl.matmul ins(%[[Input1]], %[[Input2]] : tensor<256x128xf16>, tensor<128x64xf16>) outs(%[[Empty]] : tensor<256x64xf32>) -> tensor<256x64xf32>
+// CHECK:  %[[Res:.*]] = hexkl.matmul ins(%[[Input1]], %[[Input2]] : tensor<256x128xf16>, tensor<128x64xf16>) outs(%[[Empty]] : tensor<256x64xf32>) {hexkl.mode = "micro"} -> tensor<256x64xf32>
 // CHECK:  bufferization.materialize_in_destination %[[Res]] in restrict writable %arg2 : (tensor<256x64xf32>, memref<256x64xf32>) -> ()

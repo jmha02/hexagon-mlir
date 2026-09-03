@@ -247,8 +247,21 @@ def MatmulToHexKL : InterfacePass<"matmul-to-hexkl", "mlir::FunctionOpInterface"
   let options = [
     Option<"mode", "mode", "std::string",
            /*default=*/"\"micro\"",
-           "HexKL API mode: 'micro' (default) or 'macro'">
+           "HexKL API mode: 'micro', 'macro', or 'hybrid' (constant weights "
+           "use macro and runtime weights use micro)">
   ];
+}
+
+def BatchMatmulToHexKL : Pass<"batch-matmul-to-hexkl", "func::FuncOp"> {
+  let summary = "Expand default-layout batch matmul into rank-2 HMX candidates";
+  let description = [{
+    Rewrites a static, default-layout linalg.batch_matmul with f16 inputs into
+    a loop of rank-2 linalg.matmul operations. This exposes runtime attention
+    GEMMs to the existing HexKL micro lowering. The transformation is opt-in;
+    the HexKL macro API still requires constant weights and is not used for
+    these runtime operands.
+  }];
+  let constructor = "hexagon::createBatchMatmulToHexKLPass()";
 }
 
 def DecomposeHexKLMatmul :
@@ -267,6 +280,17 @@ def DecomposeHexKLMatmul :
     - Result readback and format conversion (f16 to f32)
   }];
   let constructor = "hexagon::createDecomposeHexKLMatmulPass()";
+}
+
+def PlanHexKLMicroWorkspaces : Pass<"plan-hexkl-micro-workspaces", "func::FuncOp"> {
+  let summary = "Reuse static VTCM workspaces for sequential HMX micro matmuls";
+  let description = [{
+    Replaces the static workspaces marked by DecomposeHexKLMatmulPass with a
+    single function-scope VTCM arena and zero-offset views. Functions that
+    contain scf.parallel are skipped to preserve concurrency safety. Dynamic
+    workspaces remain unchanged.
+  }];
+  let constructor = "hexagon::createPlanHexKLMicroWorkspacesPass()";
 }
 
 def ConvTiling : Pass<"conv-tiling", "func::FuncOp"> {
@@ -342,10 +366,12 @@ def MemoryOffsets : Pass<"memory-offsets", "func::FuncOp"> {
     offsets.
 
     Restrictions (see MemoryOffsetsPass.cpp for details):
-    - Only static, unconditional allocations are handled. Dynamic-sized allocs
-      and allocs inside loops are left untouched.
-    - All allocs are laid out simultaneously (no liveness analysis); allocs
-      with non-overlapping lifetimes do not share memory.
+    - Only static allocations are handled. Dynamic-sized allocs are left
+      untouched.
+    - Sequential allocations in the same block may reuse storage after their
+      last direct use.
+    - Allocations with aliases, nested-region users, or different control-flow
+      blocks remain conservatively exclusive.
   }];
   let options = [
     Option<"bufferSize", "buffer-size", "int64_t",

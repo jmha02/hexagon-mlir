@@ -4,7 +4,7 @@
 // Case 1: Fallback mode — two memref.alloc (space 1) + one
 // hexagonmem.alloc (space 0, untouched). Expect: one consolidated
 // hexagonmem.alloc sized exactly to need + two memref.view +
-// no memref.dealloc.
+// no memref.dealloc. The allocations overlap, so both retain distinct slots.
 // ===================================================================
 func.func @add_using_offsets(%arg0: memref<64xi8>, %arg1: memref<64xi8>, %arg2: memref<64xi8>) {
   %0 = memref.alloc() : memref<64xi8, 1>
@@ -30,6 +30,29 @@ func.func @add_using_offsets(%arg0: memref<64xi8>, %arg1: memref<64xi8>, %arg2: 
 // CHECK: memref.copy %arg1, %[[INPUT2_MEM]] : memref<64xi8> to memref<64xi8>
 // CHECK: linalg.add ins(%[[INPUT1_VIEW]], %[[INPUT2_MEM]] : memref<64xi8, 1>, memref<64xi8>) outs(%[[OUTPUT_VIEW]] : memref<64xi8, 1>)
 // CHECK: hexagonmem.copy %[[OUTPUT_VIEW]], %arg2 : memref<64xi8, 1> to memref<64xi8>
+// CHECK-NOT: memref.dealloc
+
+// -----
+
+// ===================================================================
+// Case 6: Sequential lifetimes. The second allocation starts after the
+// first deallocation, so the lifetime-aware planner should reuse offset 0.
+// ===================================================================
+func.func @test_lifetime_reuse(%A: memref<32xi8>) {
+  %first = memref.alloc() : memref<32xi8, 1>
+  memref.copy %A, %first : memref<32xi8> to memref<32xi8, 1>
+  memref.dealloc %first : memref<32xi8, 1>
+  %second = memref.alloc() : memref<32xi8, 1>
+  memref.copy %A, %second : memref<32xi8> to memref<32xi8, 1>
+  memref.dealloc %second : memref<32xi8, 1>
+  return
+}
+
+// CHECK-LABEL: func.func @test_lifetime_reuse
+// CHECK: %[[REUSE_BUF:.*]] = hexagonmem.alloc() {alignment = 2048 : i64} : memref<32xi8, 1>
+// CHECK: %[[REUSE_ZERO:.*]] = arith.constant 0 : index
+// CHECK: memref.view %[[REUSE_BUF]][%{{.*}}][] : memref<32xi8, 1> to memref<32xi8, 1>
+// CHECK: memref.view %[[REUSE_BUF]][%{{.*}}][] : memref<32xi8, 1> to memref<32xi8, 1>
 // CHECK-NOT: memref.dealloc
 
 // -----

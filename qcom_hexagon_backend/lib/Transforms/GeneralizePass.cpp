@@ -24,6 +24,7 @@
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 #include "mlir/Transforms/Passes.h"
 
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/Debug.h"
 #include <algorithm>
 #include <numeric>
@@ -56,8 +57,37 @@ FailureOr<linalg::GenericOp>
 LinalgGeneralizePass::GeneralizeOp(IRRewriter &rewriter,
                                    linalg::LinalgOp linalgOp) {
   rewriter.setInsertionPoint(linalgOp);
+  // The pinned LLVM fork uses legacy Linalg attributes for Torch-MLIR
+  // interchange.  Some upstream GenericOp builder overloads still rely on
+  // the properties representation and can return a generic op without its
+  // required trait attributes.  Snapshot the named-op traits before the
+  // replacement and restore them explicitly when needed.
+  SmallVector<AffineMap> indexingMaps = linalgOp.getIndexingMapsArray();
+  SmallVector<utils::IteratorType> iteratorTypes =
+      linalgOp.getIteratorTypesArray();
+  int32_t inputCount = static_cast<int32_t>(linalgOp.getDpsInputs().size());
+  int32_t initCount = static_cast<int32_t>(linalgOp.getDpsInits().size());
   FailureOr<linalg::GenericOp> generalizedOp =
       linalg::generalizeNamedOp(rewriter, linalgOp);
+  if (succeeded(generalizedOp)) {
+    linalg::GenericOp genericOp = *generalizedOp;
+    if (!genericOp->getAttr("indexing_maps"))
+      genericOp->setAttr("indexing_maps",
+                         rewriter.getAffineMapArrayAttr(indexingMaps));
+    if (!genericOp->getAttr("iterator_types")) {
+      SmallVector<Attribute> iteratorAttrs = llvm::map_to_vector(
+          iteratorTypes, [&](utils::IteratorType iterator) -> Attribute {
+            return linalg::IteratorTypeAttr::get(rewriter.getContext(),
+                                                  iterator);
+          });
+      genericOp->setAttr("iterator_types",
+                         rewriter.getArrayAttr(iteratorAttrs));
+    }
+    if (!genericOp->getAttr("operandSegmentSizes"))
+      genericOp->setAttr(
+          "operandSegmentSizes",
+          rewriter.getDenseI32ArrayAttr({inputCount, initCount}));
+  }
   return generalizedOp;
 }
 
@@ -92,8 +122,8 @@ void LinalgGeneralizePass::runOnOperation() {
             linalg::LogOp, linalg::MapOp, linalg::MaxOp, linalg::MulOp,
             linalg::NegFOp, linalg::ReduceOp, linalg::MatmulTransposeBOp,
             linalg::BatchMatmulTransposeBOp,
-            // Fix for Flash-Attention : Don't generalize transpose
-            linalg::TransposeOp, linalg::SubOp>(linalgOp.getOperation())) {
+            linalg::TransposeOp,
+            linalg::SubOp>(linalgOp.getOperation())) {
       namedOps.push_back(linalgOp);
     }
   });

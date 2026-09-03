@@ -15,8 +15,10 @@ add_mlir_library(Transforms
   DecomposeTensorConcatPass.cpp
   MatmulToConvPass.cpp
   MatmulToHexKLPass.cpp
+  BatchMatmulToHexKLPass.cpp
   CopyCanonicalizationPass.cpp
   DecomposeHexKLMatmulPass.cpp
+  PlanHexKLMicroWorkspacesPass.cpp
   ConvTilingPass.cpp
   ConvertLayoutPass.cpp
   ExpandMathOpsPass.cpp
@@ -67,4 +69,5 @@ add_mlir_library(Transforms
   MLIRTransforms
   MLIRMathTransforms
   MLIRSupport
+  HexagonCommon
 )

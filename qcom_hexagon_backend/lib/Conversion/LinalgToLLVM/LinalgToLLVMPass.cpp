@@ -233,9 +233,13 @@ public:
           mlir::hexagon::createFoldResourceTransposePass());
       pm.addNestedPass<func::FuncOp>(
           mlir::hexagon::createFoldCastsIntoMatmulPass());
+      if (enableHexKLBatchMatmul &&
+          (hexKLMode == "micro" || hexKLMode == "hybrid"))
+        pm.addNestedPass<func::FuncOp>(
+            mlir::hexagon::createBatchMatmulToHexKLPass());
       pm.addNestedPass<func::FuncOp>(
           createMatmulToHexKLPass(setHexKLMode(MatmulToHexKLOptions{})));
-      if (hexKLMode == "macro") {
+      if (hexKLMode == "macro" || hexKLMode == "hybrid") {
         pm.addNestedPass<func::FuncOp>(
             hexagon::createPreprocessWeightsForHMXPass());
       }
@@ -422,12 +426,17 @@ public:
     }
 
     if (enableHexKL) {
-      if (hexKLMode == "macro") {
+      if (hexKLMode == "macro" || hexKLMode == "hybrid") {
         // Lower to HexKL macro API
         pm.addNestedPass<func::FuncOp>(createLowerHexKLMatmulToMacroPass());
-      } else {
+      }
+      if (hexKLMode == "micro" || hexKLMode == "hybrid") {
         // Decompose hexkl.matmul to micro ops
-        pm.addNestedPass<func::FuncOp>(createDecomposeHexKLMatmulPass());
+        pm.addNestedPass<func::FuncOp>(createDecomposeHexKLMatmulPass(
+            enableHexKLMicroStaticWorkspace));
+        if (enableHexKLMicroWorkspacePlanning)
+          pm.addNestedPass<func::FuncOp>(
+              createPlanHexKLMicroWorkspacesPass());
       }
     }
 

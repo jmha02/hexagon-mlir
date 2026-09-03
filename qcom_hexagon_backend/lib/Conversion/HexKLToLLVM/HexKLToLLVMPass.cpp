@@ -67,11 +67,15 @@ getMatmulRefFn(ModuleOp module, const LLVMTypeConverter &typeConverter,
                                 argTys, voidTy);
 }
 
-// Common helper: extract aligned pointer from lowered memref descriptor.
-static Value alignedPtr(ConversionPatternRewriter &rewriter, Location loc,
-                        Value memrefDesc) {
+// Runtime APIs consume a pointer to the first logical element, not merely
+// the allocation's aligned base.  The distinction matters for memref.subview
+// values: tensor.extract_slice of a batched attention operand becomes a
+// memref with a non-zero descriptor offset after bufferization.
+static Value bufferPtr(ConversionPatternRewriter &rewriter, Location loc,
+                       Value memrefDesc, const LLVMTypeConverter &converter,
+                       MemRefType type) {
   MemRefDescriptor desc(memrefDesc);
-  return desc.alignedPtr(rewriter, loc);
+  return desc.bufferPtr(rewriter, loc, converter, type);
 }
 
 struct LowerMatmul : public ConvertOpToLLVMPattern<hexkl::MatmulOp> {
@@ -94,9 +98,12 @@ struct LowerMatmul : public ConvertOpToLLVMPattern<hexkl::MatmulOp> {
       return failure();
 
     // --- Extract aligned data pointers using helper function ---
-    Value outPtr = alignedPtr(rewriter, loc, adaptor.getOuts());
-    Value lhsPtr = alignedPtr(rewriter, loc, adaptor.getLhs());
-    Value rhsPtr = alignedPtr(rewriter, loc, adaptor.getRhs());
+    Value outPtr = bufferPtr(rewriter, loc, adaptor.getOuts(),
+                             *getTypeConverter(), resType);
+    Value lhsPtr = bufferPtr(rewriter, loc, adaptor.getLhs(),
+                             *getTypeConverter(), lhsType);
+    Value rhsPtr = bufferPtr(rewriter, loc, adaptor.getRhs(),
+                             *getTypeConverter(), rhsType);
 
     // --- Extract matrix extents as index-typed values ---
     // lhs: [n_row, n_inner], rhs: [n_inner, n_col], out: [n_row, n_col]
@@ -477,7 +484,9 @@ struct LowerSetupAccReadF16
     // no-op
 
     // vtcm_base
-    Value vtcmBase = alignedPtr(rewriter, loc, adaptor.getHmxBlock());
+    auto hmxType = cast<MemRefType>(op.getHmxBlock().getType());
+    Value vtcmBase = bufferPtr(rewriter, loc, adaptor.getHmxBlock(),
+                               *getTypeConverter(), hmxType);
     MemRefDescriptor hmxDesc(adaptor.getHmxBlock());
 
     // vtcm_size (element count of memref<?xi8>)
@@ -539,7 +548,9 @@ struct LowerAccReadF16
     ModuleOp module = op->getParentOfType<ModuleOp>();
     // no-op
 
-    Value vtcmBase = alignedPtr(rewriter, loc, adaptor.getHmxBlock());
+    auto hmxType = cast<MemRefType>(op.getHmxBlock().getType());
+    Value vtcmBase = bufferPtr(rewriter, loc, adaptor.getHmxBlock(),
+                               *getTypeConverter(), hmxType);
     MemRefDescriptor hmxDesc(adaptor.getHmxBlock());
     Value vtcmSizeIdx = hmxDesc.size(rewriter, loc, 0);
     Value vtcmSizeI32 = castToI32(rewriter, loc, vtcmSizeIdx);
@@ -577,8 +588,12 @@ struct LowerCopySubmatrixToF16
     ModuleOp module = op->getParentOfType<ModuleOp>();
     // no-op
 
-    Value vtcmBase = alignedPtr(rewriter, loc, adaptor.getHmxBlock());
-    Value srcPtr = alignedPtr(rewriter, loc, adaptor.getSrc());
+    auto hmxType = cast<MemRefType>(op.getHmxBlock().getType());
+    auto srcType = cast<MemRefType>(op.getSrc().getType());
+    Value vtcmBase = bufferPtr(rewriter, loc, adaptor.getHmxBlock(),
+                               *getTypeConverter(), hmxType);
+    Value srcPtr = bufferPtr(rewriter, loc, adaptor.getSrc(),
+                             *getTypeConverter(), srcType);
 
     auto fn = getCopySubmatrixToF16Fn(module, rewriter);
     if (failed(fn))
@@ -606,7 +621,9 @@ struct LowerRmToAhF16
     Location loc = op.getLoc();
     ModuleOp module = op->getParentOfType<ModuleOp>();
     // no-op
-    Value vtcmBase = alignedPtr(rewriter, loc, adaptor.getHmxBlock());
+    auto hmxType = cast<MemRefType>(op.getHmxBlock().getType());
+    Value vtcmBase = bufferPtr(rewriter, loc, adaptor.getHmxBlock(),
+                               *getTypeConverter(), hmxType);
     auto fn = getRmToAhF16Fn(module, rewriter);
     if (failed(fn))
       return failure();
@@ -627,8 +644,12 @@ struct LowerRmToWhF16
                                 ConversionPatternRewriter &rewriter) const {
     Location loc = op.getLoc();
     ModuleOp module = op->getParentOfType<ModuleOp>();
-    Value vtcmBase = alignedPtr(rewriter, loc, adaptor.getHmxBlock());
-    Value srcPtr = alignedPtr(rewriter, loc, adaptor.getSrc());
+    auto hmxType = cast<MemRefType>(op.getHmxBlock().getType());
+    auto srcType = cast<MemRefType>(op.getSrc().getType());
+    Value vtcmBase = bufferPtr(rewriter, loc, adaptor.getHmxBlock(),
+                               *getTypeConverter(), hmxType);
+    Value srcPtr = bufferPtr(rewriter, loc, adaptor.getSrc(),
+                             *getTypeConverter(), srcType);
     auto fn = getRmToWhF16Fn(module, rewriter);
     if (failed(fn))
       return failure();
@@ -650,7 +671,9 @@ struct LowerMmF16 : public ConvertOpToLLVMPattern<hexkl::MicroHMXMmF16Op> {
                                 ConversionPatternRewriter &rewriter) const {
     Location loc = op.getLoc();
     ModuleOp module = op->getParentOfType<ModuleOp>();
-    Value vtcmBase = alignedPtr(rewriter, loc, adaptor.getHmxBlock());
+    auto hmxType = cast<MemRefType>(op.getHmxBlock().getType());
+    Value vtcmBase = bufferPtr(rewriter, loc, adaptor.getHmxBlock(),
+                               *getTypeConverter(), hmxType);
     auto fn = getMmF16Fn(module, rewriter);
     if (failed(fn))
       return failure();
@@ -671,7 +694,9 @@ struct LowerAhToRmF16
                                 ConversionPatternRewriter &rewriter) const {
     Location loc = op.getLoc();
     ModuleOp module = op->getParentOfType<ModuleOp>();
-    Value vtcmBase = alignedPtr(rewriter, loc, adaptor.getHmxBlock());
+    auto hmxType = cast<MemRefType>(op.getHmxBlock().getType());
+    Value vtcmBase = bufferPtr(rewriter, loc, adaptor.getHmxBlock(),
+                               *getTypeConverter(), hmxType);
     auto fn = getAhToRmF16Fn(module, rewriter);
     if (failed(fn))
       return failure();
@@ -692,8 +717,12 @@ struct LowerCopyF16ToF32Submatrix
                                 ConversionPatternRewriter &rewriter) const {
     Location loc = op.getLoc();
     ModuleOp module = op->getParentOfType<ModuleOp>();
-    Value vtcmBase = alignedPtr(rewriter, loc, adaptor.getHmxBlock());
-    Value dstPtr = alignedPtr(rewriter, loc, adaptor.getDst());
+    auto hmxType = cast<MemRefType>(op.getHmxBlock().getType());
+    auto dstType = cast<MemRefType>(op.getDst().getType());
+    Value vtcmBase = bufferPtr(rewriter, loc, adaptor.getHmxBlock(),
+                               *getTypeConverter(), hmxType);
+    Value dstPtr = bufferPtr(rewriter, loc, adaptor.getDst(),
+                             *getTypeConverter(), dstType);
     auto fn = getCopyF16ToF32SubmatrixFn(module, rewriter);
     if (failed(fn))
       return failure();

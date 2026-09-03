@@ -6,7 +6,7 @@ set(LINALG_HEXAGON_BINARY_DIR "${CMAKE_CURRENT_BINARY_DIR}")
 include_directories(${CMAKE_CURRENT_SOURCE_DIR}/include)
 include_directories(${CMAKE_CURRENT_SOURCE_DIR}/bin)
 include_directories(${CMAKE_CURRENT_BINARY_DIR}/include) # Tablegen'd files
-include_directories(${Python3_INCLUDE_DIR})
+include_directories(${Python3_INCLUDE_DIRS})
 include_directories(${pybind11_INCLUDE_DIR})
 
 add_subdirectory(include)
@@ -27,6 +27,7 @@ add_triton_plugin(TritonHexagon
     ${dialect_libs}
     ${conversion_libs}
     ${extension_libs}
+    MLIRLinalgDialect
     TritonLinalgLLVM
     AffineToLLVM
     LinalgToLLVM
@@ -41,3 +42,5 @@ add_triton_plugin(TritonHexagon
     # Hexagon runtime routines
     hexagon_runtime
 )
+
+target_link_libraries(TritonHexagon PRIVATE Python3::Module pybind11::headers)

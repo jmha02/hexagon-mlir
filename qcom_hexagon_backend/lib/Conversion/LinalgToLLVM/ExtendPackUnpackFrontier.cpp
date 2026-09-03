@@ -90,6 +90,18 @@ using namespace mlir::linalg;
 
 namespace {
 
+// Avoid instantiating GenericOp::getAttributeNames() in this GCC-built
+// plugin. The MLIR dialect archive is built with Clang and the inline static
+// cache otherwise becomes a mixed-toolchain ODR symbol in libtriton.
+static SmallVector<NamedAttribute>
+getGenericOpPrunedAttributeList(linalg::GenericOp genericOp) {
+  SmallVector<StringRef> elidedAttrs = {
+      "doc", "indexing_maps", "iterator_types", "library_call",
+      "operandSegmentSizes"};
+  elidedAttrs.push_back(LinalgDialect::kMemoizedIndexingMapsAttrName);
+  return mlir::getPrunedAttributeList(genericOp.getOperation(), elidedAttrs);
+}
+
 static bool hasGatherSemantics(linalg::GenericOp genericOp) {
   for (Operation &op : genericOp.getBody()->getOperations())
     if (isa<tensor::ExtractOp, linalg::IndexOp>(op))
@@ -521,7 +533,7 @@ expandGenericOp(RewriterBase &rewriter, GenericOp genericOp,
   auto newGenericOp = linalg::GenericOp::create(
       rewriter, loc, destTypes, inputOperands, destInitVals, indexingMaps,
       expandedIterTypes,
-      /*bodyBuild=*/nullptr, linalg::getPrunedAttributeList(genericOp));
+      /*bodyBuild=*/nullptr, getGenericOpPrunedAttributeList(genericOp));
   rewriter.cloneRegionBefore(genericOp.getRegion(), newGenericOp.getRegion(),
                              newGenericOp.getRegion().begin());
   return newGenericOp;
@@ -1254,7 +1266,7 @@ packGenericOp(RewriterBase &rewriter, GenericOp genericOp,
   }
   auto newGenericOp = linalg::GenericOp::create(
       rewriter, loc, types, inputOperands, dests, indexingMaps, iterTypes,
-      /*bodyBuild=*/nullptr, linalg::getPrunedAttributeList(genericOp));
+      /*bodyBuild=*/nullptr, getGenericOpPrunedAttributeList(genericOp));
   rewriter.cloneRegionBefore(genericOp.getRegion(), newGenericOp.getRegion(),
                              newGenericOp.getRegion().begin());
   return newGenericOp;

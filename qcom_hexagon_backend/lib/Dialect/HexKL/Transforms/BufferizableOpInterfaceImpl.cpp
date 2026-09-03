@@ -46,9 +46,15 @@ struct MatmulOpInterface
         getBuffer(rewriter, matmulOp.getOuts(), options, state);
     if (failed(outputBuffer))
       return failure();
-    hexkl::MatmulOp::create(rewriter, matmulOp.getLoc(),
-                            /*result=*/TypeRange(), *inputBuffer, *inputBuffer2,
-                            *outputBuffer);
+    auto bufferizedMatmul = hexkl::MatmulOp::create(
+        rewriter, matmulOp.getLoc(), /*result=*/TypeRange(), *inputBuffer,
+        *inputBuffer2, *outputBuffer);
+    // The lowering mode is selected before bufferization.  Preserve it when
+    // replacing the tensor op with its memref form; otherwise a runtime
+    // micro matmul loses its marker and is later treated as a macro matmul in
+    // hybrid mode.
+    if (Attribute mode = matmulOp->getAttr("hexkl.mode"))
+      bufferizedMatmul->setAttr("hexkl.mode", mode);
     replaceOpWithBufferizedValues(rewriter, op, *outputBuffer);
     return success();
   }

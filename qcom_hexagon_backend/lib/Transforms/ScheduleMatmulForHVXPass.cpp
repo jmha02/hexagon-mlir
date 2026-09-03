@@ -56,6 +56,16 @@ FailureOr<linalg::GenericOp>
 ScheduleMatmulForHVXPass::GeneralizeOp(IRRewriter &rewriter,
                                        linalg::LinalgOp linalgOp) {
   rewriter.setInsertionPoint(linalgOp);
+  // The pinned LLVM fork still consumes the legacy Linalg attributes during
+  // interchange.  Some upstream generalizeNamedOp builders populate the
+  // newer properties representation only, which leaves GenericOp with an
+  // invalid/empty legacy iterator_types array.  Snapshot the named-op traits
+  // before replacing it and restore the legacy attributes explicitly.
+  SmallVector<AffineMap> indexingMaps = linalgOp.getIndexingMapsArray();
+  SmallVector<utils::IteratorType> iteratorTypes =
+      linalgOp.getIteratorTypesArray();
+  int32_t inputCount = static_cast<int32_t>(linalgOp.getDpsInputs().size());
+  int32_t initCount = static_cast<int32_t>(linalgOp.getDpsInits().size());
   FailureOr<linalg::GenericOp> generalizedOp =
       linalg::generalizeNamedOp(rewriter, linalgOp);
   if (failed(generalizedOp)) {
@@ -63,6 +73,22 @@ ScheduleMatmulForHVXPass::GeneralizeOp(IRRewriter &rewriter,
     signalPassFailure();
     return failure(); // Return a failure result
   }
+  linalg::GenericOp genericOp = *generalizedOp;
+  if (!genericOp->getAttr("indexing_maps"))
+    genericOp->setAttr("indexing_maps",
+                       rewriter.getAffineMapArrayAttr(indexingMaps));
+  if (!genericOp->getAttr("iterator_types")) {
+    SmallVector<Attribute> iteratorAttrs = llvm::map_to_vector(
+        iteratorTypes, [&](utils::IteratorType iterator) -> Attribute {
+          return linalg::IteratorTypeAttr::get(rewriter.getContext(),
+                                                iterator);
+        });
+    genericOp->setAttr("iterator_types", rewriter.getArrayAttr(iteratorAttrs));
+  }
+  if (!genericOp->getAttr("operandSegmentSizes"))
+    genericOp->setAttr(
+        "operandSegmentSizes",
+        rewriter.getDenseI32ArrayAttr({inputCount, initCount}));
   return generalizedOp;
 }
 

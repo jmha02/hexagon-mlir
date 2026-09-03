@@ -76,6 +76,12 @@ void setLinalgToLLVMOptions(
   options.enableHexagonmemCopyToDMA =
       !arch_kwargs.at("enableHexagonmemCopyToDMA").compare(TRUE);
   options.enableHexKL = !arch_kwargs.at("enableHexKL").compare(TRUE);
+  options.enableHexKLBatchMatmul =
+      !arch_kwargs.at("enableHexKLBatchMatmul").compare(TRUE);
+  options.enableHexKLMicroWorkspacePlanning =
+      !arch_kwargs.at("enableHexKLMicroWorkspacePlanning").compare(TRUE);
+  options.enableHexKLMicroStaticWorkspace =
+      !arch_kwargs.at("enableHexKLMicroStaticWorkspace").compare(TRUE);
   options.hexKLMode = arch_kwargs.at("hexKLMode");
   options.enableCollapseAddressSpace =
       !arch_kwargs.at("enableCollapseAddressSpace").compare(TRUE);

@@ -31,6 +31,10 @@ target_link_libraries(linalg-hexagon-translate PRIVATE
     # MLIR core
     MLIROptLib
     MLIRIR
+    # Keep the upstream Linalg op registration in this standalone tool.  The
+    # aggregate dialect registry is not sufficient for the generated
+    # attribute-name cache used by linalg.generic verification.
+    MLIRLinalgDialect
     MLIRLLVMDialect
     MLIRPass
     MLIRSupport
@@ -80,6 +84,11 @@ target_link_libraries(linalg-hexagon-opt PRIVATE
     MLIRRegisterAllDialects
     MLIRRegisterAllPasses
     MLIRRegisterAllExtensions
+
+    # Triton GPU IR verification and canonicalization helpers referenced by
+    # the Triton dialect objects linked into this standalone optimizer.
+    TritonGPUTransforms
+    TritonNvidiaGPUTransforms
 )
 
 mlir_check_all_link_libraries(linalg-hexagon-opt)

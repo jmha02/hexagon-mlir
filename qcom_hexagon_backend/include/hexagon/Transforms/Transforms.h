@@ -83,8 +83,14 @@ std::unique_ptr<OperationPass<func::FuncOp>> createMatmulToConvPass();
 std::unique_ptr<InterfacePass<FunctionOpInterface>> createMatmulToHexKLPass(
     const MatmulToHexKLOptions &options = MatmulToHexKLOptions());
 
+std::unique_ptr<OperationPass<func::FuncOp>>
+createBatchMatmulToHexKLPass();
+
 std::unique_ptr<InterfacePass<FunctionOpInterface>>
-createDecomposeHexKLMatmulPass();
+createDecomposeHexKLMatmulPass(bool useStaticWorkspace = true);
+
+std::unique_ptr<OperationPass<func::FuncOp>>
+createPlanHexKLMicroWorkspacesPass();
 
 std::unique_ptr<OperationPass<func::FuncOp>> createInsertScratchArgPass(
     const InsertScratchArgOptions &options = InsertScratchArgOptions());

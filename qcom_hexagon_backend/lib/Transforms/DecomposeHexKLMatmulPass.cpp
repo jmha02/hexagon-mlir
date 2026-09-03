@@ -38,10 +38,21 @@ using namespace hexagon;
 namespace {
 
 struct DecomposeHexKLMatmul final : public OpRewritePattern<hexkl::MatmulOp> {
-  DecomposeHexKLMatmul(MLIRContext *ctx) : OpRewritePattern(ctx) {}
+  bool useStaticWorkspace;
+
+  DecomposeHexKLMatmul(MLIRContext *ctx, bool useStaticWorkspace)
+      : OpRewritePattern(ctx), useStaticWorkspace(useStaticWorkspace) {}
 
   LogicalResult matchAndRewrite(hexkl::MatmulOp op,
                                 PatternRewriter &rewriter) const override {
+    // Hybrid lowering runs the macro pass first.  Keep macro-marked ops out
+    // of the micro decomposition; an unmarked op remains micro for backward
+    // compatibility with standalone uses of this pass.
+    if (auto mode = op->getAttrOfType<StringAttr>("hexkl.mode");
+        mode && mode.getValue() != "micro")
+      return rewriter.notifyMatchFailure(op,
+                                         "matmul is marked for macro lowering");
+
     Location loc = op.getLoc();
     Value lhs = op.getLhs();
     Value rhs = op.getRhs();
@@ -62,7 +73,8 @@ struct DecomposeHexKLMatmul final : public OpRewritePattern<hexkl::MatmulOp> {
     }
 
     // Validate static shape compatibility if available
-    if (lhsType.hasStaticShape() && rhsType.hasStaticShape() &&
+    if (useStaticWorkspace && lhsType.hasStaticShape() &&
+        rhsType.hasStaticShape() &&
         resultType.hasStaticShape()) {
       int64_t M = lhsShape[0];
       int64_t K_lhs = lhsShape[1];
@@ -123,12 +135,36 @@ struct DecomposeHexKLMatmul final : public OpRewritePattern<hexkl::MatmulOp> {
     Value vtcmBytes = arith::MulIOp::create(rewriter, loc, vtcmTiles, idx4096);
 
     // Manual VTCM alloc; tag for bufferization and dealloc after outer loop.
-    auto vtcmType =
-        MemRefType::get({ShapedType::kDynamic}, rewriter.getI8Type(),
-                        MemRefLayoutAttrInterface{},
-                        IntegerAttr::get(rewriter.getI32Type(), 1));
-    auto vtcmAlloc =
-        hexagonmem::AllocOp::create(rewriter, loc, vtcmType, vtcmBytes);
+    // For static K, make the workspace shape static so the subsequent
+    // micro-workspace planner can hoist and reuse one arena across the
+    // sequential HMX calls in the function. Dynamic K keeps the original
+    // runtime-sized allocation and is intentionally left unplanned.
+    MemRefType vtcmType;
+    hexagonmem::AllocOp vtcmAlloc;
+    if (lhsType.hasStaticShape() && rhsType.hasStaticShape() &&
+        resultType.hasStaticShape()) {
+      int64_t staticKTiles = (lhsShape[1] + 31) / 32;
+      int64_t staticWorkspaceBytes = (2 * staticKTiles + 5) * 4096;
+      vtcmType = MemRefType::get({staticWorkspaceBytes},
+                                 rewriter.getI8Type(),
+                                 MemRefLayoutAttrInterface{},
+                                 IntegerAttr::get(rewriter.getI32Type(), 1));
+      // HexKL requires 2 KiB alignment for activation addresses.  The
+      // runtime VTCM allocator accepts this alignment (and <=128-byte
+      // allocations), but does not accept 4 KiB as an allocation request.
+      // The workspace slots below remain 4 KiB apart; 4 KiB offsets are also
+      // 2 KiB-aligned and therefore satisfy the micro API.
+      vtcmAlloc = hexagonmem::AllocOp::create(
+          rewriter, loc, vtcmType, ValueRange{}, /*alignment=*/2048);
+    } else {
+      vtcmType = MemRefType::get(
+          {ShapedType::kDynamic}, rewriter.getI8Type(),
+          MemRefLayoutAttrInterface{},
+          IntegerAttr::get(rewriter.getI32Type(), 1));
+      vtcmAlloc =
+          hexagonmem::AllocOp::create(rewriter, loc, vtcmType, vtcmBytes);
+    }
+    vtcmAlloc->setAttr("hexkl.micro_workspace", rewriter.getUnitAttr());
     vtcmAlloc->setAttr("bufferization.manual_deallocation",
                        rewriter.getUnitAttr());
     Value vtcm = vtcmAlloc.getResult();
@@ -234,12 +270,19 @@ struct DecomposeHexKLMatmul final : public OpRewritePattern<hexkl::MatmulOp> {
   }
 };
 
-void populateDecomposeHexKLMatmulPatterns(RewritePatternSet &patterns) {
-  patterns.add<DecomposeHexKLMatmul>(patterns.getContext());
+void populateDecomposeHexKLMatmulPatterns(RewritePatternSet &patterns,
+                                          bool useStaticWorkspace) {
+  patterns.add<DecomposeHexKLMatmul>(patterns.getContext(),
+                                     useStaticWorkspace);
 }
 
 struct DecomposeHexKLMatmulPass
     : public ::impl::DecomposeHexKLMatmulBase<DecomposeHexKLMatmulPass> {
+  bool useStaticWorkspace;
+
+  explicit DecomposeHexKLMatmulPass(bool useStaticWorkspace)
+      : useStaticWorkspace(useStaticWorkspace) {}
+
   void getDependentDialects(DialectRegistry &registry) const override {
     registry
         .insert<hexkl::HexKLDialect, hexagonmem::HexagonMemDialect,
@@ -248,7 +291,7 @@ struct DecomposeHexKLMatmulPass
 
   void runOnOperation() override {
     RewritePatternSet patterns(&getContext());
-    populateDecomposeHexKLMatmulPatterns(patterns);
+    populateDecomposeHexKLMatmulPatterns(patterns, useStaticWorkspace);
     if (failed(applyPatternsGreedily(getOperation(), std::move(patterns)))) {
       return signalPassFailure();
     }
@@ -258,6 +301,6 @@ struct DecomposeHexKLMatmulPass
 } // namespace
 
 std::unique_ptr<InterfacePass<mlir::FunctionOpInterface>>
-hexagon::createDecomposeHexKLMatmulPass() {
-  return std::make_unique<DecomposeHexKLMatmulPass>();
+hexagon::createDecomposeHexKLMatmulPass(bool useStaticWorkspace) {
+  return std::make_unique<DecomposeHexKLMatmulPass>(useStaticWorkspace);
 }
